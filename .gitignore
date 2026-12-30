@@ -1,0 +1,14 @@
+/vendor/
+/target/
+/build.*/
+/resignkit
+/.venv/
+__pycache__/
+*.ipa
+*.mobileprovision
+*.p12
+*.pem
+*.log
+*.plist
+.env
+.DS_Store
