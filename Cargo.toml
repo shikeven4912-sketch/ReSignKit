@@ -1,0 +1,17 @@
+[package]
+name="resignkit"
+license="MIT"
+version="0.1.0"
+edition="2024"
+[dependencies]
+isideload={path="vendor"}
+keyring={version="4.1.0", features=["v1"]}
+tokio={version="1",features=["full"]}
+rootcause="0.13"
+serde_json="1"
+zeroize="1"
+rustls={version="0.23",default-features=false,features=["ring","std"]}
+
+[[bin]]
+name="resignkit"
+path="main.rs"
