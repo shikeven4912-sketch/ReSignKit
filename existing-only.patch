@@ -1,0 +1,383 @@
+--- a/src/anisette/remote_v3/mod.rs
++++ b/src/anisette/remote_v3/mod.rs
+@@ -229,37 +229,13 @@
+         gs: &Arc<GrandSlam>,
+         force_reset: bool,
+     ) -> Result<&mut AnisetteState, Report> {
+-        if force_reset {
+-            warn!("Resetting anisette state");
+-            self.state = Some(AnisetteState::new());
+-        } else if self.state.is_none() {
+-            if let Ok(Some(state)) = &self.storage.retrieve_data(ANISETTE_STATE_KEY) {
+-                if let Ok(state) = plist::from_bytes(state) {
+-                    info!("Loaded existing anisette state");
+-                    self.state = Some(state);
+-                } else {
+-                    warn!("Failed to parse existing anisette state, starting fresh");
+-                    self.state = Some(AnisetteState::new());
+-                }
+-            } else {
+-                info!("No existing anisette state found");
+-                self.state = Some(AnisetteState::new());
+-            }
+-        }
+-
+-        let state = self.state.as_mut().ok_or_report()?;
+-        if !state.is_provisioned() {
+-            info!("Provisioning required...");
+-            Self::provision(state, gs, &self.url, self.websocket_proxy.as_deref())
+-                .await
+-                .context("Failed to provision")?;
+-        }
+-        let buf = Vec::new();
+-        let mut writer = std::io::BufWriter::new(buf);
+-        plist::to_writer_xml(&mut writer, &state)?;
+-        self.storage
+-            .store_data(ANISETTE_STATE_KEY, &writer.into_inner()?)?;
+-
++        if force_reset {return Err(report!("Manual iLoader refresh needed"));}
++        if self.state.is_none(){
++            let bytes=self.storage.retrieve_data(ANISETTE_STATE_KEY)?.ok_or_report()?;
++            self.state=Some(plist::from_bytes(&bytes)?);
++        }
++        let state=self.state.as_mut().ok_or_report()?;
++        if !state.is_provisioned(){return Err(report!("Missing provisioned state"));}
+         Ok(state)
+     }
+ 
+--- a/src/dev/certificates.rs
++++ b/src/dev/certificates.rs
+@@ -125,54 +125,6 @@
+             .collect())
+     }
+ 
+-    async fn revoke_development_cert(
+-        &mut self,
+-        team: &DeveloperTeam,
+-        serial_number: &str,
+-        device_type: impl Into<Option<DeveloperDeviceType>> + Send,
+-    ) -> Result<(), Report> {
+-        let body = plist!(dict {
+-            "teamId": &team.team_id,
+-            "serialNumber": serial_number,
+-        });
+-
+-        self.developer_session()
+-            .send_dev_request_no_response(
+-                &dev_url("revokeDevelopmentCert", device_type),
+-                Some(body),
+-            )
+-            .await
+-            .context("Failed to revoke development certificate")?;
+-
+-        Ok(())
+-    }
+-
+-    async fn submit_development_csr(
+-        &mut self,
+-        team: &DeveloperTeam,
+-        csr_content: String,
+-        machine_name: String,
+-        device_type: impl Into<Option<DeveloperDeviceType>> + Send,
+-    ) -> Result<CertRequest, Report> {
+-        let body = plist!(dict {
+-            "teamId": &team.team_id,
+-            "csrContent": csr_content,
+-            "machineName": machine_name,
+-            "machineId": Uuid::new_v4().to_string().to_uppercase(),
+-        });
+-
+-        let cert: CertRequest = self
+-            .developer_session()
+-            .send_dev_request(
+-                &dev_url("submitDevelopmentCSR", device_type),
+-                body,
+-                "certRequest",
+-            )
+-            .await
+-            .context("Failed to submit development CSR")?;
+-
+-        Ok(cert)
+-    }
+ }
+ 
+ impl CertificatesApi for DeveloperSession {
+--- a/src/sideload/cert_identity.rs
++++ b/src/sideload/cert_identity.rs
+@@ -130,27 +130,7 @@
+             });
+         }
+ 
+-        if let Err(e) = found {
+-            error!("Failed to check for matching certificate: {:?}", e);
+-        }
+-        info!("Requesting new certificate");
+-        let (cert, x509_cert) = Self::request_certificate(
+-            &pr,
+-            machine_name.to_string(),
+-            developer_session,
+-            team,
+-            max_certs_behavior,
+-        )
+-        .await?;
+-
+-        info!("Successfully obtained certificate");
+-
+-        Ok(Self {
+-            machine_id: cert.machine_id.clone().unwrap_or_default(),
+-            machine_name: cert.machine_name.clone().unwrap_or_default(),
+-            certificate: x509_cert,
+-            private_key: pr,
+-        })
++        bail!("Existing identity required")
+     }
+ 
+     pub fn profile_to_certificate_chain(
+@@ -236,14 +216,7 @@
+             return Ok(RsaPrivateKey::from_pkcs8_der(&priv_key)?);
+         }
+ 
+-        let mut rng = rand::thread_rng();
+-        let private_key = RsaPrivateKey::new(&mut rng, 2048)?;
+-        storage.store_data(
+-            &format!("{}/key", email_hash),
+-            private_key.to_pkcs8_der()?.as_bytes(),
+-        )?;
+-
+-        Ok(private_key)
++        bail!("Existing key required")
+     }
+ 
+     async fn find_matching(
+@@ -286,143 +259,4 @@
+         Ok(None)
+     }
+ 
+-    async fn request_certificate<C: MaxCertsCallback>(
+-        private_key: &RsaPrivateKey,
+-        machine_name: String,
+-        developer_session: &mut DeveloperSession,
+-        team: &DeveloperTeam,
+-        max_certs_behavior: &MaxCertsBehavior<C>,
+-    ) -> Result<(DevelopmentCertificate, Certificate), Report> {
+-        let csr = Self::build_csr(private_key).context("Failed to generate CSR")?;
+-
+-        let mut i = 0;
+-        let mut existing_certs: Option<Vec<DevelopmentCertificate>> = None;
+-
+-        while i < 4 {
+-            i += 1;
+-
+-            let result = developer_session
+-                .submit_development_csr(team, csr.clone(), machine_name.clone(), None)
+-                .await;
+-
+-            match result {
+-                Ok(request) => {
+-                    let apple_certs = developer_session.list_ios_certs(team).await?;
+-
+-                    let apple_cert = apple_certs
+-                        .iter()
+-                        .find(|c| c.certificate_id == Some(request.cert_request_id.clone()))
+-                        .ok_or_else(|| {
+-                            report!("Failed to find certificate after submitting CSR")
+-                        })?;
+-
+-                    let x509_cert = Certificate::from_der(
+-                        apple_cert
+-                            .cert_content
+-                            .as_ref()
+-                            .ok_or_else(|| report!("Certificate content missing"))?
+-                            .as_ref(),
+-                    )?;
+-
+-                    return Ok((apple_cert.clone(), x509_cert));
+-                }
+-                Err(e) => {
+-                    let error = e
+-                        .iter_reports()
+-                        .find_map(|node| node.downcast_current_context::<SideloadError>());
+-                    if let Some(SideloadError::DeveloperError(code, _)) = error {
+-                        if *code == 7460 {
+-                            if existing_certs.is_none() {
+-                                existing_certs = Some(
+-                                    developer_session
+-                                        .list_ios_certs(team)
+-                                        .await?
+-                                        .iter()
+-                                        .filter(|c| c.serial_number.is_some())
+-                                        .cloned()
+-                                        .collect(),
+-                                );
+-                            }
+-                            Self::revoke_others(
+-                                developer_session,
+-                                team,
+-                                max_certs_behavior,
+-                                SideloadError::DeveloperError(
+-                                    *code,
+-                                    "Maximum number of certificates reached".to_string(),
+-                                ),
+-                                existing_certs.as_mut().ok_or_report()?,
+-                            )
+-                            .await?;
+-                        } else {
+-                            return Err(e);
+-                        }
+-                    }
+-                }
+-            };
+-        }
+-
+-        Err(report!("Reached max attempts to request certificate"))
+-    }
+-
+-    fn build_csr(private_key: &RsaPrivateKey) -> Result<String, Report> {
+-        let mut params = CertificateParams::new(vec![])?;
+-        let mut dn = DistinguishedName::new();
+-
+-        dn.push(DnType::CountryName, "US");
+-        dn.push(DnType::StateOrProvinceName, "STATE");
+-        dn.push(DnType::LocalityName, "LOCAL");
+-        dn.push(DnType::OrganizationName, "ORGNIZATION");
+-        dn.push(DnType::CommonName, "CN");
+-        params.distinguished_name = dn;
+-
+-        let subject_key = KeyPair::from_pkcs8_pem_and_sign_algo(
+-            &private_key.to_pkcs8_pem(LineEnding::LF)?,
+-            &PKCS_RSA_SHA256,
+-        )?;
+-
+-        Ok(params.serialize_request(&subject_key)?.pem()?)
+-    }
+-
+-    async fn revoke_others<C: MaxCertsCallback>(
+-        developer_session: &mut DeveloperSession,
+-        team: &DeveloperTeam,
+-        max_certs_behavior: &MaxCertsBehavior<C>,
+-        error: SideloadError,
+-        existing_certs: &mut Vec<DevelopmentCertificate>,
+-    ) -> Result<(), Report> {
+-        match max_certs_behavior {
+-            MaxCertsBehavior::Revoke => {
+-                if let Some(cert) = existing_certs.pop() {
+-                    info!(
+-                        "Revoking certificate with name: {:?} ({:?})",
+-                        cert.name, cert.machine_name
+-                    );
+-                    developer_session
+-                        .revoke_development_cert(team, &cert.serial_number.ok_or_report()?, None)
+-                        .await?;
+-                    Ok(())
+-                } else {
+-                    error!("No more certificates to revoke but still hitting max certs error");
+-                    Err(error.into())
+-                }
+-            }
+-            MaxCertsBehavior::Error => Err(error.into()),
+-            MaxCertsBehavior::Prompt(prompt_fn) => {
+-                let certs_to_revoke = prompt_fn(existing_certs.to_vec()).await?;
+-                if certs_to_revoke.is_none() {
+-                    error!("User did not select any certificates to revoke");
+-                    return Err(error.into());
+-                }
+-                for serial in certs_to_revoke.ok_or_report()? {
+-                    info!("Revoking certificate with serial number: {}", serial);
+-                    developer_session
+-                        .revoke_development_cert(team, &serial, None)
+-                        .await?;
+-                    existing_certs.retain(|c| c.serial_number != Some(serial.clone()));
+-                }
+-                Ok(())
+-            }
+-        }
+-    }
+ }
+--- a/src/sideload/sideloader.rs
++++ b/src/sideload/sideloader.rs
+@@ -114,9 +114,10 @@
+             .extensions_behavior
+             .behavior(app.bundle.app_extensions())
+             .await?;
+-        let mut app_ids = app
+-            .register_app_ids(&extensions_behavior, &mut self.dev_session, &team)
+-            .await?;
++        if special.is_some() {
++            bail!("Special apps are unsupported");
++        }
++        let app_ids = self.dev_session.list_app_ids(&team, None).await?.app_ids;
+         let main_app_id = match app_ids
+             .iter()
+             .find(|app_id| app_id.identifier == main_app_id_str)
+@@ -130,71 +131,6 @@
+             }
+         }
+         .clone();
+-
+-        let group_identifier = format!(
+-            "group.{}",
+-            if Some(SpecialApp::SideStoreLc) == special {
+-                format!("com.SideStore.SideStore.{}", team.team_id)
+-            } else {
+-                main_app_id_str.clone()
+-            }
+-        );
+-
+-        let app_group = self
+-            .dev_session
+-            .ensure_app_group(&team, &main_app_name, &group_identifier, None)
+-            .await?;
+-
+-        let extensions = app.bundle.app_extensions();
+-
+-        for app_id in app_ids.iter_mut() {
+-            // TODO: Parse groups from entitlements and add them properly.
+-            // TODO: The app group entitlement is being enabled twice right now if it is specified in the macho
+-            // TODO: This works and I have more important things to do right now so I will come back to it later
+-            app_id
+-                .ensure_group_feature(&mut self.dev_session, &team)
+-                .await?;
+-
+-            self.dev_session
+-                .assign_app_group(&team, &app_group, app_id, None)
+-                .await?;
+-
+-            let macho = if app_id.identifier == main_app_id.identifier {
+-                app.bundle.executable()
+-            } else {
+-                extensions
+-                    .iter()
+-                    .find(|b| b.bundle_identifier() == Some(&app_id.identifier))
+-                    .ok_or_report()?
+-                    .executable()
+-            }
+-            .ok_or_report()?;
+-            if let Ok(e) = macho::read_macho_entitlements(&macho) {
+-                if let Some(e) = e {
+-                    self.dev_session
+-                        .v1_apply_capabilities_for_entitlements(&team, app_id, &e)
+-                        .await?;
+-                }
+-            } else {
+-                warn!("Failed to read entitlements from {}", app_id.identifier);
+-            }
+-        }
+-
+-        if let Some(callback) = &progress_callback {
+-            callback(0.15).await;
+-        }
+-
+-        info!("App IDs configured");
+-
+-        app.apply_special_app_behavior(
+-            &special,
+-            &group_identifier,
+-            &cert_identity,
+-            pairing_file,
+-            device_udid,
+-        )
+-        .await
+-        .context("Failed to modify app bundle")?;
+ 
+         let main_provisioning_profile = self
+             .dev_session
