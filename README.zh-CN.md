@@ -1,5 +1,11 @@
 # ReSignKit
 
+## 桌面测试版
+
+[独立 Mac 应用与使用说明](desktop/README.zh-CN.md) · 下文仅适用于原命令行版本。
+
+## CLI
+
 [English](README.md) · macOS 无线自动续签命令行工具，实验版。
 
 ## 为什么写 ReSignKit

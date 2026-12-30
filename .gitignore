@@ -12,3 +12,7 @@ __pycache__/
 *.plist
 .env
 .DS_Store
+/desktop/vendor/
+/desktop/dist/
+/desktop/target/
+/desktop/idevice/

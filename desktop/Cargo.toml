@@ -1,0 +1,25 @@
+[package]
+name="rkengine"
+license="MIT"
+version="0.1.0"
+edition="2024"
+[dependencies]
+isideload={path="vendor"}
+keyring={version="4.1.0", features=["v1"]}
+tokio={version="1",features=["full"]}
+rootcause="0.13"
+serde_json="1"
+zeroize="1"
+rustls={version="0.23",default-features=false,features=["ring","std"]}
+
+idevice={version="0.1.68",default-features=false,features=["usbmuxd","tcp","heartbeat","misagent","installation_proxy"]}
+plist="1"
+zip={version="9",default-features=false,features=["deflate"]}
+sha2="0.11"
+hex="0.4"
+[[bin]]
+name="rkengine"
+path="main.rs"
+
+[patch.crates-io]
+idevice={path="idevice"}

@@ -1,0 +1,92 @@
+--- a/src/sideload/cert_identity.rs
++++ b/src/sideload/cert_identity.rs
+@@ -131,9 +131,9 @@
+         }
+
+         if let Err(e) = found {
+-            error!("Failed to check for matching certificate: {:?}", e);
++            return Err(e);
+         }
+-        info!("Requesting new certificate");
++        if std::env::args().nth(1).as_deref()!=Some("install"){ bail!("identity required"); }
+         let (cert, x509_cert) = Self::request_certificate(
+             &pr,
+             machine_name.to_string(),
+@@ -236,6 +236,7 @@
+             return Ok(RsaPrivateKey::from_pkcs8_der(&priv_key)?);
+         }
+
++        if std::env::args().nth(1).as_deref()!=Some("install"){ bail!("identity required"); }
+         let mut rng = rand::thread_rng();
+         let private_key = RsaPrivateKey::new(&mut rng, 2048)?;
+         storage.store_data(
+--- a/src/sideload/install.rs
++++ b/src/sideload/install.rs
+@@ -72,6 +72,57 @@
+     Ok(())
+ }
+
++pub async fn upgrade_app(
++    provider: &impl IdeviceProvider,
++    app_path: &Path,
++    progress_callback: impl Fn(u64) + Send + Sync,
++) -> Result<(), Report> {
++    let mut afc_client = AfcClient::connect(provider)
++        .await
++        .map_err(Error::IdeviceError)?;
++
++    let dir = format!(
++        "PublicStaging/{}",
++        app_path.file_name().ok_or_report()?.to_string_lossy()
++    );
++    let total_size = get_dir_size(app_path).unwrap_or(1) as f64;
++    let mut uploaded = 0;
++    let cb = |progress: f64| {
++        progress_callback((progress * 70.0) as u64);
++    };
++    afc_upload_dir(
++        &mut afc_client,
++        app_path,
++        &dir,
++        &cb,
++        &mut uploaded,
++        total_size,
++    )
++    .await?;
++
++    let mut instproxy_client = InstallationProxyClient::connect(provider)
++        .await
++        .map_err(Error::IdeviceError)?;
++
++    let options = plist!(dict {
++        "PackageType": "Developer"
++    });
++
++    instproxy_client
++        .upgrade_with_callback(
++            dir,
++            Some(plist::Value::Dictionary(options)),
++            async |(percentage, _)| {
++                progress_callback((70.0 + 0.3 * percentage as f64) as u64);
++            },
++            (),
++        )
++        .await
++        .map_err(Error::IdeviceError)?;
++
++    Ok(())
++}
++
+ /// Installs an ***already signed*** app onto your device.
+ /// To sign and install an app, see [`crate::sideload::sideload_app`]
+ pub async fn install_app_rsd(
+--- a/src/sideload/sideloader.rs
++++ b/src/sideload/sideloader.rs
+@@ -104,6 +104,7 @@
+
+         let mut app = Application::new(app_path)?;
+         let special = app.get_special_app();
++        if special.is_some(){bail!("special app");}
+
+         let main_bundle_id = app.main_bundle_id()?;
+         let main_app_name = app.main_app_name()?;

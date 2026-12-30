@@ -1,5 +1,11 @@
 # ReSignKit
 
+## Desktop preview
+
+[Standalone Mac app and setup](desktop/README.md) · The instructions below apply to the original CLI only.
+
+## CLI
+
 [简体中文](README.zh-CN.md) · Experimental macOS CLI for renewing an existing iOS or iPadOS app over Wi-Fi.
 
 ## Why I built ReSignKit

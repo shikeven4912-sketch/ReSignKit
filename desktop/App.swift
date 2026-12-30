@@ -1,0 +1,347 @@
+import ServiceManagement
+import SwiftUI
+import UniformTypeIdentifiers
+
+final class Lifecycle: NSObject, NSApplicationDelegate {
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+@main struct ReSignKit: App {
+  @NSApplicationDelegateAdaptor(Lifecycle.self) var lifecycle
+  @StateObject var m = Store()
+  var body: some Scene {
+    Window("ReSignKit", id: "main") { Root(m: m).frame(minWidth: 820, minHeight: 610) }
+      .defaultSize(width: 960, height: 710)
+      .commands {
+        CommandGroup(replacing: .newItem) {
+          Button("导入 IPA…") { m.choose() }.keyboardShortcut("o").disabled(m.busy || m.blocked)
+        }
+      }
+    MenuBarExtra("ReSignKit", systemImage: "arrow.triangle.2.circlepath") { Tray(m: m) }
+  }
+}
+struct Tray: View {
+  @ObservedObject var m: Store
+  @Environment(\.openWindow) var open
+  var body: some View {
+    Button("显示 ReSignKit") {
+      open(id: "main")
+      NSApp.activate(ignoringOtherApps: true)
+    }
+    Text(m.status)
+    Divider()
+    Button(m.auto ? "暂停自动续签" : "开启自动续签") { m.setAuto(!m.auto) }.disabled(m.busy || m.team.isEmpty)
+    Button("检查到期应用") { m.tick() }.disabled(!m.auto || m.busy)
+    Divider()
+    Button("退出 ReSignKit") { NSApp.terminate(nil) }.disabled(m.busy)
+  }
+}
+struct Root: View {
+  @ObservedObject var m: Store
+  @State var email = ""
+  @State var password = ""
+  @State var confirm = false
+  @State var dropping = false
+  @State var loginItem = SMAppService.mainApp.status == .enabled
+  let titles = ["我的应用", "账户与设备", "自动续签", "活动记录"]
+  let icons = [
+    "square.grid.2x2", "person.crop.circle", "clock.arrow.circlepath", "list.bullet.rectangle",
+  ]
+  var body: some View {
+    NavigationSplitView {
+      VStack(alignment: .leading, spacing: 20) {
+        HStack(spacing: 10) {
+          Image(systemName: "arrow.triangle.2.circlepath").font(.title.bold()).foregroundStyle(
+            .white
+          ).frame(width: 40, height: 40).background(
+            .blue.gradient, in: RoundedRectangle(cornerRadius: 11))
+          Text("ReSignKit").font(.title3.bold())
+        }.padding(.horizontal, 14).padding(.top, 16)
+        List(selection: $m.page) {
+          ForEach(0..<4) { i in Label(titles[i], systemImage: icons[i]).tag(i).padding(.vertical, 5)
+          }
+        }.listStyle(.sidebar)
+        VStack(alignment: .leading, spacing: 9) {
+          Label(m.team.isEmpty ? "未登录" : "团队 " + m.team, systemImage: "person.circle")
+          HStack {
+            Circle().fill(m.auto ? Color.green : .secondary).frame(width: 7, height: 7)
+            Text(m.auto ? "自动续签已开启" : "自动续签已暂停")
+          }.font(.caption).foregroundStyle(.secondary)
+        }.padding(18)
+      }.navigationSplitViewColumnWidth(min: 172, ideal: 194, max: 234)
+    } detail: {
+      VStack(spacing: 0) {
+        ScrollView {
+          VStack(alignment: .leading, spacing: 19) {
+            HStack {
+              Text(titles[m.page]).font(.largeTitle.bold())
+              Spacer()
+              if m.page == 0 {
+                Button {
+                  m.choose()
+                } label: {
+                  Label("导入 IPA", systemImage: "plus")
+                }.buttonStyle(.borderedProminent).controlSize(.large)
+              }
+            }
+            switch m.page {
+            case 0: library
+            case 1: account
+            case 2: settings
+            default: logs
+            }
+          }.padding(26).frame(maxWidth: 850, alignment: .leading).disabled(m.busy || m.blocked)
+        }.frame(maxWidth: .infinity)
+        Divider()
+        HStack(spacing: 10) {
+          if m.busy {
+            ProgressView().controlSize(.small)
+          } else {
+            Image(systemName: m.failed ? "exclamationmark.triangle.fill" : "info.circle")
+              .foregroundStyle(m.failed ? Color.orange : .secondary)
+          }
+          Text(m.status).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          Spacer()
+          if m.failed && !m.blocked { Button("账户与设备") { m.page = 1 } }
+        }.padding(.horizontal, 20).padding(.vertical, 13)
+      }.background(Color(nsColor: .windowBackgroundColor))
+    }
+    .onChange(of: m.page) { _, p in if p != 1 { password = "" } }
+    .onDrop(of: [UTType.fileURL], isTargeted: $dropping) { items in
+      guard !m.busy, !m.blocked, let item = items.first else { return false }
+      item.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+        if let data, let u = URL(dataRepresentation: data, relativeTo: nil), u.isFileURL {
+          DispatchQueue.main.async { m.importIPA(u) }
+        }
+      }
+      return true
+    }
+    .alert("确认签名并安装？", isPresented: $confirm) {
+      Button("取消", role: .cancel) {}
+      Button("签名并安装") { m.install() }
+    } message: {
+      Text(
+        "目标设备为 " + deviceName + "，团队为 " + m.team
+          + "。将按需注册设备、App ID 和应用组，配置能力、下载描述文件，并在没有匹配证书时申请开发证书。不会撤销证书。同标识应用会原地升级，请先备份数据，并停用其他续签任务。")
+    }
+  }
+  var deviceName: String { m.devices.first { $0.s("id") == m.selected }?.s("name") ?? "未选择" }
+  func panel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    VStack(alignment: .leading, spacing: 14, content: content).padding(19).frame(
+      maxWidth: .infinity, alignment: .leading
+    ).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 15))
+      .overlay(RoundedRectangle(cornerRadius: 15).stroke(.quaternary))
+  }
+  @ViewBuilder var library: some View {
+    if m.pending == nil {
+      Button {
+        m.choose()
+      } label: {
+        HStack(spacing: 22) {
+          Image(systemName: "shippingbox.fill").font(.system(size: 46)).foregroundStyle(
+            .blue.gradient
+          ).frame(width: 76)
+          VStack(alignment: .leading, spacing: 8) {
+            Text("拖入 IPA 文件").font(.title2.bold())
+            Text("或点按此处选择文件，先检查，再安装。").foregroundStyle(.secondary)
+          }
+          Spacer()
+          Image(systemName: "arrow.up.right.circle").font(.title2).foregroundStyle(.blue)
+        }.padding(26).frame(maxWidth: .infinity, minHeight: 137).background(
+          LinearGradient(
+            colors: [.blue.opacity(dropping ? 0.25 : 0.11), .cyan.opacity(0.045)],
+            startPoint: .topLeading, endPoint: .bottomTrailing),
+          in: RoundedRectangle(cornerRadius: 18)
+        ).overlay(
+          RoundedRectangle(cornerRadius: 18).stroke(
+            .blue.opacity(0.35), style: StrokeStyle(lineWidth: 1.3, dash: [6, 5])))
+      }.buttonStyle(.plain)
+    } else if let r = m.pending {
+      panel {
+        HStack {
+          Label("等待安装", systemImage: "shippingbox").foregroundStyle(.blue)
+          Spacer()
+          Button("取消导入") { m.discard() }
+        }
+        Text(r.s("name") + "  " + r.s("version")).font(.title2.bold())
+        Text(r.s("source")).textSelection(.enabled)
+        Text("包含 \(r["extensions"] as? Int ?? 0) 个扩展。扩展单独注册，安装前检查签名和权限。").foregroundStyle(
+          .secondary)
+        HStack {
+          Text(deviceName)
+          Spacer()
+          Button("账户与设备") { m.page = 1 }
+          Button("安装或升级…") { confirm = true }.buttonStyle(.borderedProminent).disabled(
+            m.team.isEmpty || m.selected.isEmpty)
+        }
+      }
+    }
+    if m.rows.isEmpty {
+      Text("首次使用").font(.title3.bold())
+      panel {
+        guide(1, "登录 Apple 账户", "使用受信任设备完成双重认证。", !m.team.isEmpty, 1)
+        Divider()
+        guide(2, "连接 iPhone 或 iPad", "在 Finder 中信任设备，开启通过 Wi-Fi 显示。", !m.selected.isEmpty, 1)
+        Divider()
+        guide(3, "安装并启用自动续签", "仅使用可信 IPA，在设备设置中开启开发者模式。", false, 2)
+      }
+    } else {
+      HStack {
+        Text("已安装 · \(m.rows.count)").font(.title3.bold())
+        Spacer()
+        Button("续签设置") { m.page = 2 }
+      }
+      ForEach(m.rows.indices, id: \.self) { i in appRow(m.rows[i]) }
+    }
+  }
+  func guide(_ i: Int, _ title: String, _ sub: String, _ done: Bool, _ page: Int) -> some View {
+    HStack(spacing: 14) {
+      Text(done ? "✓" : String(i)).font(.headline).foregroundStyle(done ? Color.green : .blue)
+        .frame(width: 30, height: 30).background(.blue.opacity(0.09), in: Circle())
+      VStack(alignment: .leading, spacing: 5) {
+        Text(title).font(.headline)
+        Text(sub).font(.callout).foregroundStyle(.secondary)
+      }
+      Spacer()
+      Button(i == 1 ? "账户" : i == 2 ? "设备" : "设置") { m.page = page }
+    }
+  }
+  func appRow(_ r: Row) -> some View {
+    let paused = r["paused"] as? Bool == true
+    let left = r.expiry.timeIntervalSinceNow
+    return panel {
+      HStack {
+        Text(r.s("name")).font(.title3.bold())
+        Text(r.s("version")).foregroundStyle(.secondary)
+        Spacer()
+        Text(
+          left <= 0
+            ? "已到期" : left < 86400 ? "剩余 \(Int(ceil(left/3600))) 小时" : "剩余 \(Int(left/86400)) 天"
+        ).foregroundStyle(left < 259200 ? Color.orange : .green)
+      }
+      Text(r.s("model") + "  ·  " + r.s("source") + "." + r.s("team")).textSelection(.enabled)
+      Text((paused ? "已暂停  ·  " : "") + "到期时间 " + r.expiry.formatted()).foregroundStyle(.secondary)
+      HStack {
+        Button("立即续签") { m.perform("renew", r) }.buttonStyle(.borderedProminent)
+        Button("回查") { m.perform("check", r) }
+        Button(paused ? "恢复" : "暂停") { m.pause(r, !paused) }
+        Spacer()
+        Menu("更多") { Button("停止管理并删除本地副本", role: .destructive) { m.remove(r) } }.fixedSize()
+      }.disabled(r.s("team") != m.team)
+    }
+  }
+  @ViewBuilder var account: some View {
+    panel {
+      Label("Apple 账户", systemImage: "person.crop.circle").font(.title3.bold())
+      if !m.team.isEmpty {
+        HStack {
+          Text("已保存会话  ·  团队 " + m.team)
+          Spacer()
+          Button("清除会话") { m.perform("clear") }
+        }
+      }
+      TextField("Apple ID", text: $email)
+      SecureField("密码", text: $password)
+      Text(
+        "登录会连接 Apple 和第三方 Anisette 服务 mac-ani.jkcoxson.com。密码及验证码仅用于本次认证，会话与签名密钥存入独立钥匙串。多团队默认使用首个团队。"
+      ).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      HStack {
+        Button(m.team.isEmpty ? "登录" : "重新认证") {
+          m.perform("login", ["email": email], password: password)
+          password = ""
+        }.buttonStyle(.borderedProminent).disabled(email.isEmpty || password.isEmpty)
+        Button("测试 Apple 连接") { m.perform("probe") }
+      }
+      if !m.team.isEmpty {
+        Divider()
+        Button("查看 iOS 开发证书与 App ID 配额") { m.perform("certificates", ["team": m.team]) }
+        if !m.quota.isEmpty {
+          Text(m.quota).font(.headline)
+          ForEach(m.certificates.indices, id: \.self) { i in
+            let c = m.certificates[i]
+            HStack {
+              Text(c.s("origin") == "Other" ? "其他来源" : c.s("origin"))
+              Spacer()
+              if let date = c["expires"] as? Double {
+                Text(
+                  Date(timeIntervalSince1970: date).formatted(date: .long, time: .omitted) + " 到期")
+              }
+            }
+          }
+          Text("仅列出 iOS 专用开发证书。多个应用可共用一张证书，扩展可能另占 App ID。").font(.caption).foregroundStyle(
+            .secondary)
+        }
+      }
+    }.textFieldStyle(.roundedBorder).controlSize(.large)
+    panel {
+      HStack {
+        Label("配对设备", systemImage: "iphone").font(.title3.bold())
+        Spacer()
+        Button("搜索设备") { m.perform("devices") }
+      }
+      if m.devices.isEmpty {
+        Text("用 USB 连接并解锁设备，在 Finder 和设备上确认信任，再点按搜索设备。").foregroundStyle(.secondary)
+      } else {
+        Picker("安装到", selection: $m.selected) {
+          ForEach(m.devices.indices, id: \.self) { i in
+            let d = m.devices[i]
+            Text(d.s("name") + " · " + d.s("link") + " · " + d.s("id").suffix(4)).tag(d.s("id"))
+          }
+        }.onChange(of: m.selected) { _, id in
+          m.host = m.devices.first { $0.s("id") == id }?.s("host") ?? ""
+        }
+        TextField("可选备用地址，例如设备的局域网 IPv4", text: $m.host).textFieldStyle(.roundedBorder)
+        Text("安装时记录备用地址，用于 Finder 无法自动发现设备时连接。").font(.caption).foregroundStyle(.secondary)
+        Button("返回我的应用") { m.page = 0 }
+      }
+    }
+  }
+  @ViewBuilder var settings: some View {
+    panel {
+      Toggle("自动续签", isOn: Binding(get: { m.auto }, set: { m.setAuto($0) })).toggleStyle(.switch)
+        .disabled(m.team.isEmpty)
+      Text("启用后，每 15 分钟检查一次。进入到期前 72 小时后会通知并自动原地升级，可能中断正在使用的应用。失败后暂停该应用，请核实后手动恢复。").foregroundStyle(
+        .secondary)
+      Divider()
+      Toggle(
+        "登录 Mac 时启动",
+        isOn: Binding(
+          get: { loginItem },
+          set: { v in
+            do {
+              if v {
+                try SMAppService.mainApp.register()
+              } else {
+                try SMAppService.mainApp.unregister()
+              }
+              loginItem = SMAppService.mainApp.status == .enabled
+              if v && !loginItem { SMAppService.openSystemSettingsLoginItems() }
+            } catch { m.message("请将应用移入应用程序目录，并检查系统登录项权限。", true) }
+          })
+      ).toggleStyle(.switch)
+      Text("关闭窗口后菜单栏仍会运行。请保持 Mac 登录、唤醒并与设备处于同一网络，退出软件会停止检查。").foregroundStyle(.secondary)
+      Button("立即检查到期应用") { m.tick() }.disabled(!m.auto)
+    }
+    panel {
+      Label("本地资料库", systemImage: "lock.shield").font(.headline)
+      Text("原始 IPA 副本与设备记录保存在这台 Mac 上。停止管理不会卸载设备上的应用。")
+      Button("在 Finder 中显示") { NSWorkspace.shared.open(home) }
+    }
+  }
+  @ViewBuilder var logs: some View {
+    if m.history.isEmpty {
+      ContentUnavailableView(
+        "暂无活动", systemImage: "clock", description: Text("这里只记录操作时间和结果，不保存原始日志。"))
+    } else {
+      Button("清除记录") {
+        m.history = []
+        m.save()
+      }
+      panel {
+        ForEach(m.history.indices, id: \.self) { i in
+          Text(m.history[i]).textSelection(.enabled)
+          Divider()
+        }
+      }
+    }
+  }
+}
