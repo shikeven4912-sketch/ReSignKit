@@ -2,13 +2,19 @@
 
 [简体中文](README.zh-CN.md) · Experimental macOS CLI for renewing an existing iOS or iPadOS app over Wi-Fi.
 
-## Why this exists — AltServer error -20970
+## Why I built ReSignKit
+
+I wanted AltStore to renew an app on my iPad automatically so I wouldn't have to re-sign it by hand every few days. I got stuck at the Apple ID sign-in step while installing AltStore through AltServer.
 
 > AltServer could not sign in with your Apple ID. Your account information was entered incorrectly. (-20970)
 
-This message appeared during an AltStore installation and motivated this project. ReSignKit reduces the number of password sign-ins needed for later renewals. After a successful login, it stores a developer session in macOS Keychain. A new process can verify that session against the expected team before signing.
+I tried [iLoader 2.4.8](https://github.com/nab138/iloader/releases/tag/v2.4.8) with the same Apple ID. This time I could sign in and install the IPA.
 
-**A working initial Apple login is required.** A cached session cannot fix a rejected first login. The message alone does not establish its cause. This independent tool does not modify AltServer or AltStore. It cannot recover accounts, skip two-factor authentication or extend Apple's provisioning limits.
+I still had to remember to renew the app. At the time, iLoader didn't offer the automatic renewal workflow I wanted. I tried handing the job back to AltStore, but signing in brought me right back to **-20970**.
+
+So I built ReSignKit. I wanted to keep the signing setup that worked with iLoader and let my Mac check when the app was due to expire, then renew it in place on my iPad over Wi-Fi.
+
+ReSignKit needs one successful sign-in. It saves the developer session in macOS Keychain and tries to reuse it for future renewals. If your first sign-in fails with -20970 and you have no valid session, ReSignKit can't sign you in.
 
 ## Is this for me?
 
