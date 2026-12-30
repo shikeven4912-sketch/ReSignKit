@@ -2,15 +2,19 @@
 
 [English](README.md) · macOS 无线自动续签命令行工具，实验版。
 
-## 为什么写这个工具
+## 为什么写 ReSignKit
 
-最初用 AltServer 安装 AltStore 时遇到了 Apple ID 登录错误 **-20970**，弹窗原文如下。
+我最初只是想让 AltStore 自动给 iPad 上的应用续签，省得每隔几天就得手动重签一次。没想到，用 AltServer 安装 AltStore 时，登录 Apple ID 这一步就卡住了。
 
 > AltServer could not sign in with your Apple ID. Your account information was entered incorrectly. (-20970)
 
-大意是 AltServer 无法使用你的 Apple ID 登录，提示账户信息输入有误。仅凭这条提示无法判断具体原因。
+后来我换成了 [iLoader 2.4.8](https://github.com/nab138/iloader/releases/tag/v2.4.8)。用同一个 Apple ID，这次顺利登录了，IPA 也装上了。
 
-ReSignKit 解决的是续签时反复登录的问题。首次成功认证后，它把开发者会话存入 Mac 钥匙串。后续进程会先检查会话和开发者团队，尽量避免重复提交密码。**首次登录仍需成功。** 如果第一次就遇到 -20970 且没有有效会话，本工具无法保证解决。它独立运行，不修改 AltServer 或 AltStore，也不能跳过双重认证或延长苹果的描述文件期限。
+应用是装好了，可续签还得自己记着。iLoader 当时没法按我想要的方式自动续签，我又试着让 AltStore 接手，结果登录时还是遇到了 **-20970**。
+
+于是我写了 ReSignKit。我想保留 iLoader 已经能用的签名方式，让 Mac 定期检查应用的签名还剩多久，快到期时就通过 Wi-Fi 给 iPad 上的应用原地续签。
+
+ReSignKit 需要先成功登录一次，之后会把开发者会话保存在 Mac 钥匙串里，续签时优先复用。如果首次登录就遇到 -20970，且没有可用的会话，这个工具也无法替你完成登录。
 
 ## 适用条件
 
