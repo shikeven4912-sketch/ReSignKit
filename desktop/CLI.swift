@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 private let usage = """
-  ReSignKit 0.4.3 · macOS
+  ReSignKit 0.4.4 · macOS
   resignkit [--json] COMMAND
     status | apps | logs                 本地状态、应用、最近活动
     devices | certificates | probe       搜索设备、查询证书配额、测试 Apple 连接
@@ -62,7 +62,7 @@ struct Failure: Error {
       return
     }
     if args == ["--version"] {
-      output(["version": "0.4.3"], "0.4.3")
+      output(["version": "0.4.4"], "0.4.4")
       return
     }
     let command = args.removeFirst()

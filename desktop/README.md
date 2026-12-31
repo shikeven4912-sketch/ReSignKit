@@ -1,5 +1,7 @@
 # ReSignKit for macOS
 
+**Install ReSignKit on your Mac only.** Unlike AltStore Classic, ReSignKit requires no companion app on your iPhone or iPad, so it uses no sideloaded app slot of its own. Your Mac handles automatic renewal. Keep it awake, signed in and running ReSignKit, with your paired device reachable over Wi-Fi or USB.
+
 [简体中文](README.zh-CN.md) · Experimental preview for Apple silicon and macOS 14+. The SwiftUI interface is in Simplified Chinese. The bundled engine runs without Python, developer tools, AltStore, AltServer or iLoader. This build is ad hoc signed and has no Developer ID signature or notarization. Gatekeeper may block it on another Mac.
 
 1. Extract the ZIP, move the app to Applications and launch it. Under 账户与设备, sign in with your Apple ID and enter the trusted-device code locally. Authentication uses Apple and the third-party Anisette service mac-ani.jkcoxson.com. Check the first returned team before proceeding. Error -20970 can still occur.
@@ -62,3 +64,7 @@ When upgrading or renewing an installed app with readable main entitlements and 
 The engine packages upgrades before opening a fresh verified connection. It checks file service readiness and available space, with one reconnect before upload. After submission only readback is retried. Confirmation in progress is separate from the final outcome.
 
 The GUI and `resignkit logs` retain 60 local entries. New records include timestamps to the second, trigger source, operation ID, relevant display name and transfer or receipt details. CLI due checks identify the command, not who launched it. Review app names before sharing logs.
+
+## 0.4.4 Menu bar
+
+Closing the main window hides the Dock icon and keeps the menu bar app running. Use the circular arrows and choose 显示 ReSignKit to reopen the window. If a menu bar manager hides the icon, mark ReSignKit as always visible. Minimizing keeps the Dock icon. Quitting stops background checks.

@@ -1,5 +1,9 @@
 # ReSignKit
 
+**只需在 Mac 上安装 ReSignKit。** 与 AltStore Classic 不同，iPhone 或 iPad 上无需再侧载管理客户端，ReSignKit 本身不会占用设备的侧载应用名额。自动续签由 Mac 发起，请保持 Mac 登录、唤醒、程序运行，并确保已配对的设备可通过局域网或 USB 连接。
+
+[下载 Mac 版](https://github.com/shikeven4912-sketch/ReSignKit/releases/latest/download/ReSignKit.zip)
+
 ## 桌面测试版
 
 [独立 Mac 应用与使用说明](desktop/README.zh-CN.md) · 下文仅适用于原命令行版本。

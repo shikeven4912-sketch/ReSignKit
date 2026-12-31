@@ -3,13 +3,41 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 final class Lifecycle: NSObject, NSApplicationDelegate {
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    sender.setActivationPolicy(.regular)
+    return true
+  }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+// Observe only the main window. Closing file pickers and sheets must not hide the Dock icon.
+private struct MainWindowPolicy: NSViewRepresentable {
+  final class Observer: NSView {
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      let center = NotificationCenter.default
+      center.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+      center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
+      guard let window else { return }
+      center.addObserver(self, selector: #selector(closing), name: NSWindow.willCloseNotification, object: window)
+      center.addObserver(self, selector: #selector(showing), name: NSWindow.didBecomeKeyNotification, object: window)
+    }
+    @objc private func closing() {
+      NSApp.setActivationPolicy(.accessory)
+    }
+    @objc private func showing() {
+      if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+    }
+  }
+  func makeNSView(context: Context) -> Observer { Observer() }
+  func updateNSView(_ view: Observer, context: Context) {}
 }
 @main struct ReSignKit: App {
   @NSApplicationDelegateAdaptor(Lifecycle.self) var lifecycle
   @StateObject var m = Store()
   var body: some Scene {
-    Window("ReSignKit", id: "main") { Root(m: m).frame(minWidth: 820, minHeight: 610) }
+    Window("ReSignKit", id: "main") {
+      Root(m: m).frame(minWidth: 820, minHeight: 610).background(MainWindowPolicy())
+    }
       .defaultSize(width: 960, height: 710)
       .commands {
         CommandGroup(replacing: .newItem) {
@@ -24,6 +52,7 @@ struct Tray: View {
   @Environment(\.openWindow) var open
   var body: some View {
     Button("显示 ReSignKit") {
+      NSApp.setActivationPolicy(.regular)
       open(id: "main")
       NSApp.activate(ignoringOtherApps: true)
     }

@@ -40,8 +40,8 @@ cat >"$app/Contents/Info.plist" <<'INFO'
 <key>CFBundleName</key><string>ReSignKit</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-<key>CFBundleShortVersionString</key><string>0.4.3</string>
-<key>CFBundleVersion</key><string>7</string>
+<key>CFBundleShortVersionString</key><string>0.4.4</string>
+<key>CFBundleVersion</key><string>8</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>通过局域网连接您已配对的 iPhone 或 iPad 以检查和续签应用。</string>
 </dict></plist>
