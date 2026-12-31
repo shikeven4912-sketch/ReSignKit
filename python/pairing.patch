@@ -1,0 +1,82 @@
+--- a/src/sni.rs
++++ b/src/sni.rs
+@@ -19,17 +19,18 @@
+ use crate::{IdeviceError, pairing_file::PairingFile};
+
+ #[derive(Debug)]
+-pub struct NoServerNameVerification {
++pub struct PairedDeviceVerifier {
+     inner: Arc<WebPkiServerVerifier>,
++    expected: CertificateDer<'static>,
+ }
+
+-impl NoServerNameVerification {
+-    pub fn new(inner: Arc<WebPkiServerVerifier>) -> Self {
+-        Self { inner }
++impl PairedDeviceVerifier {
++    pub fn new(inner: Arc<WebPkiServerVerifier>, expected: CertificateDer<'static>) -> Self {
++        Self { inner, expected }
+     }
+ }
+
+-impl ServerCertVerifier for NoServerNameVerification {
++impl ServerCertVerifier for PairedDeviceVerifier {
+     fn verify_server_cert(
+         &self,
+         _end_entity: &CertificateDer<'_>,
+@@ -38,6 +39,9 @@
+         _ocsp: &[u8],
+         _now: UnixTime,
+     ) -> Result<ServerCertVerified, rustls::Error> {
++        if _end_entity != &self.expected {
++            return Err(rustls::Error::General("Finder pairing certificate mismatch".into()));
++        }
+         Ok(ServerCertVerified::assertion())
+     }
+
+@@ -47,7 +51,7 @@
+         _cert: &CertificateDer<'_>,
+         _dss: &DigitallySignedStruct,
+     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+-        Ok(HandshakeSignatureValid::assertion())
++        self.inner.verify_tls12_signature(_message, _cert, _dss)
+     }
+
+     fn verify_tls13_signature(
+@@ -56,7 +60,7 @@
+         _cert: &CertificateDer<'_>,
+         _dss: &DigitallySignedStruct,
+     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+-        Ok(HandshakeSignatureValid::assertion())
++        self.inner.verify_tls13_signature(_message, _cert, _dss)
+     }
+
+     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+@@ -75,7 +79,8 @@
+         .unwrap();
+
+     let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store)).build()?;
+-    let verifier = Arc::new(NoServerNameVerification::new(inner));
++    config.enable_sni = false;
++    let verifier = Arc::new(PairedDeviceVerifier::new(inner, pairing_file.device_certificate.clone()));
+     config.dangerous().set_certificate_verifier(verifier);
+
+     Ok(config)
+--- a/src/services/afc/inner_file.rs
++++ b/src/services/afc/inner_file.rs
+@@ -315,13 +315,14 @@
+     }
+
+     async fn close_inner(mut self: Pin<&mut Self>) -> Result<(), IdeviceError> {
++        // A failed or cancelled close still consumes this borrowed descriptor.
++        unsafe { self.as_mut().get_unchecked_mut().dropped = true }
+         let header_payload = self.fd.to_le_bytes().to_vec();
+
+         self.as_mut()
+             .send_packet(AfcOpcode::FileClose, header_payload, Vec::new())
+             .await?;
+
+-        unsafe { Pin::into_inner_unchecked(self).dropped = true }
+         Ok(())
+     }
+ }

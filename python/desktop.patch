@@ -1,0 +1,202 @@
+--- a/src/sideload/cert_identity.rs
++++ b/src/sideload/cert_identity.rs
+@@ -131,9 +131,9 @@
+         }
+
+         if let Err(e) = found {
+-            error!("Failed to check for matching certificate: {:?}", e);
++            return Err(e);
+         }
+-        info!("Requesting new certificate");
++        if std::env::args().nth(1).as_deref()!=Some("install"){ bail!("identity required"); }
+         let (cert, x509_cert) = Self::request_certificate(
+             &pr,
+             machine_name.to_string(),
+@@ -236,6 +236,7 @@
+             return Ok(RsaPrivateKey::from_pkcs8_der(&priv_key)?);
+         }
+
++        if std::env::args().nth(1).as_deref()!=Some("install"){ bail!("identity required"); }
+         let mut rng = rand::thread_rng();
+         let private_key = RsaPrivateKey::new(&mut rng, 2048)?;
+         storage.store_data(
+--- a/src/sideload/install.rs
++++ b/src/sideload/install.rs
+@@ -72,6 +72,57 @@
+     Ok(())
+ }
+
++pub async fn upgrade_app(
++    provider: &impl IdeviceProvider,
++    app_path: &Path,
++    progress_callback: impl Fn(u64) + Send + Sync,
++) -> Result<(), Report> {
++    let mut afc_client = AfcClient::connect(provider)
++        .await
++        .map_err(Error::IdeviceError)?;
++
++    let dir = format!(
++        "PublicStaging/{}",
++        app_path.file_name().ok_or_report()?.to_string_lossy()
++    );
++    let total_size = get_dir_size(app_path).unwrap_or(1) as f64;
++    let mut uploaded = 0;
++    let cb = |progress: f64| {
++        progress_callback((progress * 70.0) as u64);
++    };
++    afc_upload_dir(
++        &mut afc_client,
++        app_path,
++        &dir,
++        &cb,
++        &mut uploaded,
++        total_size,
++    )
++    .await?;
++
++    let mut instproxy_client = InstallationProxyClient::connect(provider)
++        .await
++        .map_err(Error::IdeviceError)?;
++
++    let options = plist!(dict {
++        "PackageType": "Developer"
++    });
++
++    instproxy_client
++        .upgrade_with_callback(
++            dir,
++            Some(plist::Value::Dictionary(options)),
++            async |(percentage, _)| {
++                progress_callback((70.0 + 0.3 * percentage as f64) as u64);
++            },
++            (),
++        )
++        .await
++        .map_err(Error::IdeviceError)?;
++
++    Ok(())
++}
++
+ /// Installs an ***already signed*** app onto your device.
+ /// To sign and install an app, see [`crate::sideload::sideload_app`]
+ pub async fn install_app_rsd(
+--- a/src/sideload/sideloader.rs
++++ b/src/sideload/sideloader.rs
+@@ -26,7 +26,7 @@
+ use idevice::provider::IdeviceProvider;
+ use rootcause::{option_ext::OptionExt, prelude::*};
+ use std::{collections::BTreeMap, path::PathBuf};
+-use tracing::{info, warn};
++use tracing::info;
+
+ pub struct Sideloader<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> {
+     team_selection: TeamSelection,
+@@ -78,6 +78,8 @@
+         progress_callback: Option<F>,
+         pairing_file: Option<&[u8]>,
+         device_udid: Option<&str>,
++        memory: [Option<bool>; 2],
++        preserve_absent_group: bool,
+     ) -> Result<(PathBuf, Option<SpecialApp>), Report>
+     where
+         F: Fn(f32) -> Fut,
+@@ -104,6 +106,7 @@
+
+         let mut app = Application::new(app_path)?;
+         let special = app.get_special_app();
++        if special.is_some(){bail!("special app");}
+
+         let main_bundle_id = app.main_bundle_id()?;
+         let main_app_name = app.main_app_name()?;
+@@ -169,14 +172,25 @@
+                     .executable()
+             }
+             .ok_or_report()?;
+-            if let Ok(e) = macho::read_macho_entitlements(&macho) {
+-                if let Some(e) = e {
++            let main = app_id.identifier == main_app_id.identifier;
++            let raw = macho::read_macho_entitlements(&macho)?;
++            if raw.is_some() || (main && memory.iter().any(|v| *v == Some(true))) {
++                let mut e = raw.unwrap_or_default();
++                if main {
++                    for (key, enabled) in MEMORY_KEYS.into_iter().zip(memory) {
++                        match enabled {
++                            Some(true) => { e.insert(key.into(), plist::Value::Boolean(true)); }
++                            Some(false) => { e.remove(key); }
++                            None => {}
++                        }
++                    }
++                }
++                {
+                     self.dev_session
+                         .v1_apply_capabilities_for_entitlements(&team, app_id, &e)
+                         .await?;
+                 }
+-            } else {
+-                warn!("Failed to read entitlements from {}", app_id.identifier);
++
+             }
+         }
+
+@@ -258,7 +272,22 @@
+                             .strip_prefix(&app.bundle.bundle_dir)?
+                             .to_path_buf(),
+                         BundleInputs {
+-                            entitlements: get_entitlements(&team.team_id, ext, profile)?,
++                            entitlements: {
++                                let mut rights = get_entitlements(&team.team_id, ext, profile)?;
++                                preserve_main_group_absence(
++                                    &mut rights,
++                                    preserve_absent_group,
++                                    &id.identifier,
++                                    &main_app_id.identifier,
++                                );
++                                if id.identifier == main_app_id.identifier {
++                                    // Never grant a right absent from the issued profile.
++                                    for (key, enabled) in MEMORY_KEYS.into_iter().zip(memory) {
++                                        if enabled == Some(false) { rights.remove(key); }
++                                    }
++                                }
++                                rights
++                            },
+                             profile: Some(profile.encoded_profile.as_ref().to_vec()),
+                         },
+                     );
+@@ -334,6 +363,8 @@
+                 progress_callback,
+                 pairing_file,
+                 Some(&device_info.udid),
++                [None; 2],
++                false,
+             )
+             .await?;
+
+@@ -403,3 +434,28 @@
+         &self.apple_email
+     }
+ }
++
++pub const MEMORY_KEYS: [&str; 2] = [
++    "com.apple.developer.kernel.increased-memory-limit",
++    "com.apple.developer.kernel.extended-virtual-addressing",
++];
++
++// Apply only to the main executable just before signing. Existing groups,
++// extension rights and every unrelated entitlement must remain intact.
++pub fn preserve_main_group_absence(
++    rights: &mut plist::Dictionary,
++    preserve: bool,
++    bundle_id: &str,
++    main_id: &str,
++) {
++    const GROUPS: &str = "com.apple.security.application-groups";
++    if !preserve || bundle_id != main_id {
++        return;
++    }
++    if let Some(plist::Value::Array(groups)) = rights.get(GROUPS)
++        && let [plist::Value::String(group)] = groups.as_slice()
++        && group.strip_prefix("group.") == Some(main_id)
++    {
++        rights.remove(GROUPS);
++    }
++}
