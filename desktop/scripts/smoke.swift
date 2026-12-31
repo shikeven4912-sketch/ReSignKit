@@ -32,6 +32,10 @@ import SwiftUI
     m.pause(m.rows[0], true)
     m.tick()
     precondition(!m.busy && m.rows[0].expiry.timeIntervalSinceNow < 0)
-    print("PASS import, cleanup, rejection, outside window, pause")
+    m.rows[0]["retryAt"] = Date().addingTimeInterval(900).timeIntervalSince1970
+    m.pause(m.rows[0], false)
+    m.tick()
+    precondition(!m.busy && !m.rows[0].retryReady)
+    print("PASS backoff, import, cleanup, rejection, outside window, pause")
   }
 }

@@ -101,7 +101,9 @@ struct Root: View {
           }
           Text(m.status).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
           Spacer()
-          if m.failed && !m.blocked { Button("账户与设备") { m.page = 1 } }
+          if m.failed && !m.blocked && !["too_soon", "expiry_short"].contains(m.lastStage) {
+            Button("账户与设备") { m.page = 1 }
+          }
         }.padding(.horizontal, 20).padding(.vertical, 13)
       }.background(Color(nsColor: .windowBackgroundColor))
     }
@@ -164,6 +166,21 @@ struct Root: View {
         }
         Text(r.s("name") + "  " + r.s("version")).font(.title2.bold())
         Text(r.s("source")).textSelection(.enabled)
+        ForEach(MemoryRight.allCases, id: \.self) { right in
+          Picker(right.title, selection: Binding(
+            get: { (r[right.rawValue] as? Bool).map { $0 ? 1 : 0 } ?? -1 },
+            set: { choice in
+              m.edit {
+                m.pending?[right.rawValue] = choice < 0 ? nil : (choice == 1)
+                m.save()
+              }
+            })) {
+              Text("沿用").tag(-1)
+              Text("开启").tag(1)
+              Text("关闭").tag(0)
+            }.pickerStyle(.segmented).frame(maxWidth: 380)
+        }
+        Text("沿用已保存或已安装的权限。首次安装按签名配置处理，仅针对主应用。").font(.caption).foregroundStyle(.secondary)
         Text("包含 \(r["extensions"] as? Int ?? 0) 个扩展。扩展单独注册，安装前检查签名和权限。").foregroundStyle(
           .secondary)
         HStack {
@@ -215,11 +232,24 @@ struct Root: View {
         Spacer()
         Text(
           left <= 0
-            ? "已到期" : left < 86400 ? "剩余 \(Int(ceil(left/3600))) 小时" : "剩余 \(Int(left/86400)) 天"
+            ? "已到期"
+            : left < 86400
+              ? "剩余 \(Int(ceil(left/3600))) 小时" : "剩余 \(Int(left/86400)) 天 \(Int(left/3600)%24) 小时"
         ).foregroundStyle(left < 259200 ? Color.orange : .green)
       }
       Text(r.s("model") + "  ·  " + r.s("source") + "." + r.s("team")).textSelection(.enabled)
       Text((paused ? "已暂停  ·  " : "") + "到期时间 " + r.expiry.formatted()).foregroundStyle(.secondary)
+      HStack(spacing: 16) {
+        ForEach(MemoryRight.allCases, id: \.self) { right in
+          Toggle(right.title, isOn: Binding(
+            get: { right.desired(r) },
+            set: { m.setMemory(r, [right.rawValue: $0]) }
+          )).toggleStyle(.checkbox).disabled(r.s("team") != m.team)
+        }
+      }
+      if MemoryRight.allCases.contains(where: { $0.active(r) != $0.desired(r) }) {
+        Text("内存设置待生效，将在下次手动或自动续签时应用。").font(.caption).foregroundStyle(.orange)
+      }
       HStack {
         Button("立即续签") { m.perform("renew", r) }.buttonStyle(.borderedProminent)
         Button("回查") { m.perform("check", r) }
@@ -330,15 +360,24 @@ struct Root: View {
   @ViewBuilder var logs: some View {
     if m.history.isEmpty {
       ContentUnavailableView(
-        "暂无活动", systemImage: "clock", description: Text("这里只记录操作时间和结果，不保存原始日志。"))
+        "暂无活动", systemImage: "clock", description: Text("这里显示应用、操作来源、时间和结果，不保存原始通信内容。"))
     } else {
       Button("清除记录") {
-        m.history = []
-        m.save()
+        m.clearHistory()
       }
       panel {
         ForEach(m.history.indices, id: \.self) { i in
-          Text(m.history[i]).textSelection(.enabled)
+          let entry = m.history[i].split(separator: "\n", maxSplits: 1)
+          VStack(alignment: .leading, spacing: 5) {
+            Text(String(entry.first ?? "")).textSelection(.enabled)
+            if entry.count == 2 {
+              DisclosureGroup("操作详情") {
+                Text(String(entry[1]).replacingOccurrences(of: " · ", with: "\n"))
+                  .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                  .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+              }.font(.callout)
+            }
+          }.padding(.vertical, 4)
           Divider()
         }
       }

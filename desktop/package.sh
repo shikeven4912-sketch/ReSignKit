@@ -19,12 +19,14 @@ if [ ! -d idevice ]; then
  mv "$tmp/idevice-0.1.68" idevice
 fi
 cargo build --locked
+out="${RK_DIST:-dist}"
 app="$tmp/ReSignKit.app"
 bin="$app/Contents/MacOS"
 res="$app/Contents/Resources"
-mkdir -p "$bin" "$res" "$tmp/Icon.iconset" dist
+mkdir -p "$app/Contents/Helpers" "$bin" "$res" "$tmp/Icon.iconset" "$out"
 cp "${CARGO_TARGET_DIR:-target}/debug/rkengine" "$bin/"
 swiftc -target arm64-apple-macos14 -swift-version 5 App.swift Model.swift -o "$bin/ReSignKit"
+swiftc -target arm64-apple-macos14 -swift-version 5 CLI.swift Model.swift -o "$app/Contents/Helpers/resignkit"
 swift scripts/icon.swift "$tmp/Icon.iconset"
 iconutil -c icns "$tmp/Icon.iconset" -o "$res/Icon.icns"
 cp LICENSE.idevice ../LICENSE* "$res/"
@@ -38,15 +40,16 @@ cat >"$app/Contents/Info.plist" <<'INFO'
 <key>CFBundleName</key><string>ReSignKit</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.4.3</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>通过局域网连接您已配对的 iPhone 或 iPad 以检查和续签应用。</string>
 </dict></plist>
 INFO
 codesign --force -s - "$bin/rkengine"
+codesign --force -s - "$app/Contents/Helpers/resignkit"
 codesign --force -s - "$app"
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" "$tmp/ReSignKit.zip"
-if [ -d dist/ReSignKit.app ]; then mv dist/ReSignKit.app "$tmp/previous.app"; fi
-mv "$app" "$tmp/ReSignKit.zip" dist/
+if [ -d "$out/ReSignKit.app" ]; then mv "$out/ReSignKit.app" "$tmp/previous.app"; fi
+mv "$app" "$tmp/ReSignKit.zip" "$out/"

@@ -139,3 +139,48 @@ pub async fn heartbeat(d: &impl IdeviceProvider) -> Result<Heartbeat, Report> {
     });
     Ok(Heartbeat(task))
 }
+
+#[derive(Debug)]
+pub enum Route {
+    Mux(idevice::provider::UsbmuxdProvider),
+    Direct(Wifi),
+}
+impl Route {
+    fn inner(&self) -> &dyn IdeviceProvider {
+        match self {
+            Self::Mux(p) => p,
+            Self::Direct(p) => p,
+        }
+    }
+    pub fn host(&self) -> Option<String> {
+        match self {
+            Self::Direct(p) => Some(p.addr.to_string()),
+            _ => None,
+        }
+    }
+}
+impl IdeviceProvider for Route {
+    fn connect(
+        &self,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+        self.inner().connect(port)
+    }
+    fn label(&self) -> &str {
+        self.inner().label()
+    }
+    fn get_pairing_file(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
+        self.inner().get_pairing_file()
+    }
+}
+pub fn local(host: &str) -> bool {
+    host.parse::<IpAddr>()
+        .is_ok_and(|ip| matches!(ip,IpAddr::V4(i) if i.is_private()||i.is_link_local()))
+        || (host.len() < 256
+            && (host.ends_with(".local.") || host.ends_with(".local"))
+            && host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)))
+}

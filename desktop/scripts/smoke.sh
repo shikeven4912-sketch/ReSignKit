@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 temp=$(mktemp -d "${TMPDIR:-/tmp}/rktest.XXXXXX")
 trap 'rm -rf "$temp"' EXIT
-ditto -x -k dist/ReSignKit.zip "$temp"
+ditto -x -k "${RK_DIST:-dist}/ReSignKit.zip" "$temp"
 app="$temp/ReSignKit.app"
 codesign --verify --deep --strict "$app"
 python3 scripts/test_engine.py "$app/Contents/MacOS/rkengine"

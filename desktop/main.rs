@@ -219,17 +219,25 @@ fn validate(
     }) || field(&ent, "application-identifier")? != ident
         || field(&ent, "com.apple.developer.team-identifier")? != team
         || field(val(&p, "Entitlements")?, "application-identifier")? != ident
-        || !val(&p, "DeveloperCertificates")?
-            .as_array()
-            .unwrap()
-            .contains(&P::Data(leaf))
-        || !val(&p, "ProvisionedDevices")?
-            .as_array()
-            .unwrap()
-            .contains(&P::String(udid.into()))
-        || expiry <= minimum + 300
     {
         bail!("profile mismatch")
+    }
+    if !val(&p, "DeveloperCertificates")?
+        .as_array()
+        .unwrap()
+        .contains(&P::Data(leaf))
+    {
+        bail!("certificate_missing")
+    }
+    if !val(&p, "ProvisionedDevices")?
+        .as_array()
+        .unwrap()
+        .contains(&P::String(udid.into()))
+    {
+        bail!("device_not_covered")
+    }
+    if expiry <= minimum + 300 {
+        bail!("expiry_short")
     }
     Ok((ent, field(&p, "UUID")?.into(), expiry, fingerprint))
 }
@@ -264,6 +272,19 @@ async fn run() -> Result<J, Report> {
                     if devices.iter().any(|d| d["id"] == id) {
                         continue;
                     }
+                    let saved = hints(&json!({"hints":known["addresses"][id]}));
+                    for h in &saved {
+                        if let Ok(Ok((_, name))) =
+                            tokio::time::timeout(Duration::from_secs(10), wifi::verified(id, h))
+                                .await
+                        {
+                            devices.push(json!({"id":id,"name":name,"host":h,"link":"Wi-Fi"}));
+                            break;
+                        }
+                    }
+                    if devices.iter().any(|d| d["id"] == id) {
+                        continue;
+                    }
                     if candidates.is_none() {
                         candidates = Some(wifi::hosts().await);
                     }
@@ -291,6 +312,27 @@ async fn run() -> Result<J, Report> {
     } else {
         serde_json::from_str(&line()?)?
     };
+    if mode == "check" {
+        let tid = req["team"].as_str().unwrap_or("");
+        let source = req["source"].as_str().unwrap_or("");
+        if tid.is_empty() || source.is_empty() || req["expires"].as_u64().unwrap_or(0) == 0 {
+            bail!("missing state")
+        }
+        let bid = format!("{source}.{tid}");
+        let link = connect_read(&req, &bid, None, true).await?;
+        step("before");
+        let Some((path, ent, build)) = link.before else {
+            bail!("missing")
+        };
+        if field(&ent, "application-identifier")? != format!("{tid}.{bid}")
+            || req["path"] != path
+            || req["ent"] != serde_json::to_value(ent)?
+            || req["build"] != build
+        {
+            bail!("changed")
+        }
+        return Ok(json!({"host":link.d.host()}));
+    }
     step("session");
     type Ticket = (
         isideload::auth::apple_account::AppToken,
@@ -433,65 +475,16 @@ async fn run() -> Result<J, Report> {
     if !matches!(mode.as_str(), "install" | "renew" | "check" | "preflight") {
         bail!("mode")
     }
-    let udid = req["device"].as_str().unwrap_or("");
-    step("device");
-    let mut mux = addr.connect(1).await?;
-    if let Ok(found) = mux.get_device(udid).await {
-        return deploy(
-            found.to_provider(
-                addr,
-                if matches!(found.connection_type, Connection::Usb) {
-                    "ReSignKit"
-                } else {
-                    "ReSignKit-WiFi"
-                },
-            ),
-            req,
-            mode,
-            email,
-            session,
-            team,
-        )
-        .await;
-    }
-    let hint = req["host"].as_str().unwrap_or("");
-    if !hint.is_empty() {
-        if let Ok((tcp, _)) = wifi::verified(udid, hint).await {
-            return deploy(tcp, req, mode, email, session, team).await;
-        }
-    }
-    for host in wifi::hosts().await {
-        if host != hint
-            && let Ok((tcp, _)) = wifi::verified(udid, &host).await
-        {
-            return deploy(tcp, req, mode, email, session, team).await;
-        }
-    }
-    bail!("offline")
-}
-async fn deploy(
-    d: impl IdeviceProvider,
-    req: J,
-    mode: String,
-    email: String,
-    mut session: DeveloperSession,
-    team: isideload::dev::teams::DeveloperTeam,
-) -> Result<J, Report> {
-    let tid = team.team_id.clone();
-    let udid = req["device"].as_str().unwrap_or("");
     let source = req["source"].as_str().unwrap_or("");
+    let udid = req["device"].as_str().unwrap_or("");
     let bid = format!("{source}.{tid}");
-    let info = IdeviceInfo::from_device(&d).await?;
-    if info.udid != udid {
-        bail!("device")
-    }
-    let _heartbeat = if d.label() == "ReSignKit-WiFi" {
-        Some(wifi::heartbeat(&d).await?)
-    } else {
-        None
-    };
-    step("read_device");
-    let before = read(&d, &bid).await?;
+    let link = connect_read(&req, &bid, None, true).await?;
+    let Link {
+        d,
+        info,
+        before,
+        beat: _heartbeat,
+    } = link;
     step("before");
     if mode == "preflight" {
         use isideload::dev::certificates::CertificatesApi;
@@ -514,13 +507,7 @@ async fn deploy(
     } else if mode != "install" || old != 0 {
         bail!("missing")
     }
-    if old != 0 {
-        step("read_profile");
-        verify_profile(&d, req["profile"].as_str().unwrap_or("")).await?;
-        if mode == "check" {
-            return Ok(json!({}));
-        }
-    } else if mode != "install" {
+    if old == 0 && mode != "install" {
         bail!("missing state")
     }
     step("archive");
@@ -551,6 +538,8 @@ async fn deploy(
     ))
     .max_certs_behavior(MaxCertsBehavior::Error)
     .build();
+    let previous = before.as_ref().map(|b| &b.1);
+    let memory = memory_options(&req, previous);
     step("sign");
     let (app, _) = signer
         .sign_app(
@@ -559,6 +548,8 @@ async fn deploy(
             Some(|_: f32| async {}),
             None,
             None,
+            memory,
+            preserve_absent_group(&mode, previous),
         )
         .await?;
     step("verify");
@@ -582,7 +573,7 @@ async fn deploy(
                 count += 1;
                 let (rights, _, date, cert) = validate(&path, &bid, &tid, udid, min)?;
                 if cert != fingerprint {
-                    bail!("extension certificate")
+                    bail!("extension_changed")
                 }
                 extensions[field(&rights, "application-identifier")?] =
                     serde_json::to_value(&rights)?;
@@ -590,49 +581,119 @@ async fn deploy(
             }
         }
     }
-    if mode == "renew"
-        && (req["fingerprint"] != fingerprint || req["extensionRights"] != extensions)
-    {
-        bail!("signing drift")
+    if mode == "renew" && req["fingerprint"] != fingerprint {
+        bail!("certificate_changed")
+    }
+    if result["extensions"] != count || (mode == "renew" && req["extensionRights"] != extensions) {
+        bail!("extension_changed")
     }
     result["fingerprint"] = json!(fingerprint);
     result["extensionRights"] = extensions;
-    if result["extensions"] != count
-        || before.as_ref().is_some_and(|b| b.1 != ent)
-        || read(&d, &bid).await? != before
-    {
-        bail!("installation changed")
+    result["signedAt"] = json!(now());
+    verify_memory(previous, &ent, memory)?;
+
+    // Signing may outlive the Wi-Fi session. Revalidate identity and the old
+    // profile on a fresh transport before any transfer. Never replay signing.
+    drop(_heartbeat);
+    let mut refresh = req.clone();
+    if let Some(host) = d.host() {
+        if let Some(v) = refresh["hints"].as_array_mut() {
+            v.insert(0, json!(host));
+        }
     }
-    step("write");
+    // Large archives can take tens of seconds. Do not leave a fresh device
+    // session idle while ditto runs. Reconnect only before sending any data.
+    let archive = if before.is_some() {
+        step("pack");
+        Some(prepare_archive(&app)?)
+    } else {
+        None
+    };
+    let mut retried = false;
+    let (link, channel) = loop {
+        let link = connect_read(&refresh, &bid, None, true).await?;
+        if link.before != before {
+            bail!("installation_changed")
+        }
+        let Some(path) = archive.as_ref() else {
+            break (link, None);
+        };
+        let size = std::fs::metadata(path)?.len();
+        step("afc_connect");
+        let opened = tokio::time::timeout(Duration::from_secs(20), open_channel(&link.d)).await;
+        match opened {
+            Ok(Ok((afc, free))) => {
+                if free.is_some_and(|f| f < size) {
+                    step("afc_space");
+                    bail!("insufficient space")
+                }
+                break (link, Some(afc));
+            }
+            res => {
+                match res {
+                    Ok(Err(e)) => step(channel_stage(&e)),
+                    _ => step("afc_timeout"),
+                }
+                if retried {
+                    bail!("channel unavailable")
+                }
+                retried = true;
+                drop(link);
+                step("afc_retry");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    };
+    let Link {
+        d,
+        beat: _heartbeat,
+        ..
+    } = link;
     // Installation Proxy can close Wi-Fi before its final status arrives.
     // Never replay a write. Confirm the exact signed profile on the device.
-    let receipt = if before.is_some() {
-        isideload::sideload::install::upgrade_app(&d, &app, |_| {}).await
+    let received = if let Some(expected) = &before {
+        upgrade_archive(
+            &d,
+            archive
+                .as_deref()
+                .ok_or_else(|| report!("missing archive"))?,
+            &bid,
+            expected,
+            channel.ok_or_else(|| report!("missing channel"))?,
+        )
+        .await?
     } else {
-        isideload::sideload::install::install_app(&d, &app, |_| {}).await
+        step("write");
+        tokio::time::timeout(
+            Duration::from_secs(480),
+            isideload::sideload::install::install_app(&d, &app, |_| {}),
+        )
+        .await
+        .is_ok_and(|v| v.is_ok())
     };
-    step(if receipt.is_ok() {
-        "after"
-    } else {
-        "reconcile"
-    });
+    step(if received { "after" } else { "reconcile" });
+    drop(_heartbeat);
     let mut confirmed = None;
-    for delay in [6, 8, 12] {
+    if let Some(host) = d.host() {
+        refresh["host"] = json!(host);
+    }
+    for delay in [6, 10, 18] {
         tokio::time::sleep(Duration::from_secs(delay)).await;
-        let Ok(Ok(Some((path, actual, build)))) =
-            tokio::time::timeout(Duration::from_secs(45), read(&d, &bid)).await
-        else {
+        // Read-only recovery never returns to deploy, even after a lost acknowledgement.
+        let Ok(link) = connect_read(&refresh, &bid, Some(&uuid), false).await else {
             continue;
         };
-        if ent != actual || result["build"] != build || before.as_ref().is_some_and(|b| b.0 == path)
-        {
+        let Some((path, actual, build)) = link.before else {
             continue;
-        }
-        if tokio::time::timeout(Duration::from_secs(30), verify_profile(&d, &uuid))
-            .await
-            .is_ok_and(|r| r.is_ok())
+        };
+        if ent == actual
+            && result["build"] == build
+            && !before.as_ref().is_some_and(|b| b.0 == path)
         {
             confirmed = Some(path);
+            if let Some(host) = link.d.host().or_else(|| d.host()) {
+                result["host"] = json!(host);
+            }
             break;
         }
     }
@@ -643,7 +704,7 @@ async fn deploy(
     result["profile"] = json!(uuid);
     Ok(result)
 }
-async fn verify_profile(d: &impl IdeviceProvider, id: &str) -> Result<(), Report> {
+async fn verify_profile(d: &impl IdeviceProvider, id: &str) -> Result<bool, Report> {
     let mut mis = MisagentClient::connect(d).await?;
     tokio::time::sleep(Duration::from_millis(800)).await;
     if id.len() != 36
@@ -653,9 +714,9 @@ async fn verify_profile(d: &impl IdeviceProvider, id: &str) -> Result<(), Report
             .iter()
             .any(|p| p.windows(id.len()).any(|s| s == id.as_bytes()))
     {
-        bail!("missing profile")
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
@@ -675,6 +736,16 @@ async fn main() {
                 "-20970",
                 "-22410",
                 "7460",
+                "expiry_short",
+                "certificate_changed",
+                "extension_changed",
+                "memory_limit",
+                "virtual_address",
+                "permissions_changed",
+                "installation_changed",
+                "device_not_covered",
+                "certificate_missing",
+                "profile mismatch",
                 "identity required",
                 "special app",
             ] {
@@ -687,4 +758,521 @@ async fn main() {
         Err(_) => step("timeout"),
     }
     std::process::exit(1)
+}
+
+const MEMORY: [&str; 2] = [
+    "com.apple.developer.kernel.increased-memory-limit",
+    "com.apple.developer.kernel.extended-virtual-addressing",
+];
+fn memory_options(req: &J, previous: Option<&P>) -> [Option<bool>; 2] {
+    std::array::from_fn(|i| {
+        req[["memoryLimit", "virtualAddress"][i]]
+            .as_bool()
+            .or_else(|| {
+                previous.map(|p| {
+                    p.as_dictionary()
+                        .and_then(|d| d.get(MEMORY[i]))
+                        .and_then(P::as_boolean)
+                        .unwrap_or(false)
+                })
+            })
+    })
+}
+fn verify_memory(
+    previous: Option<&P>,
+    signed: &P,
+    options: [Option<bool>; 2],
+) -> Result<(), Report> {
+    let mut expected = previous.cloned();
+    for (i, key) in MEMORY.iter().enumerate() {
+        if let Some(enabled) = options[i] {
+            let value = signed.as_dictionary().and_then(|d| d.get(*key));
+            if value.and_then(P::as_boolean).unwrap_or(false) != enabled {
+                if i == 0 {
+                    bail!("memory_limit")
+                }
+                bail!("virtual_address")
+            }
+            if let Some(d) = expected.as_mut().and_then(P::as_dictionary_mut) {
+                d.remove(*key);
+                if let Some(v) = value {
+                    d.insert((*key).into(), v.clone());
+                }
+            }
+        }
+    }
+    if expected.as_ref().is_some_and(|p| p != signed) {
+        bail!("permissions_changed")
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_preserves_previous_and_checks_both_rights() {
+    let mut d = plist::Dictionary::new();
+    d.insert(MEMORY[0].into(), true.into());
+    let old = P::Dictionary(d.clone());
+    assert_eq!(
+        memory_options(&json!({}), Some(&old)),
+        [Some(true), Some(false)]
+    );
+    let opts = memory_options(
+        &json!({"memoryLimit":false,"virtualAddress":true}),
+        Some(&old),
+    );
+    assert!(verify_memory(Some(&old), &old, opts).is_err());
+    d.remove(MEMORY[0]);
+    assert!(verify_memory(None, &P::Dictionary(d.clone()), opts).is_err());
+    d.insert(MEMORY[1].into(), true.into());
+    verify_memory(Some(&old), &P::Dictionary(d.clone()), opts).unwrap();
+    d.insert("other".into(), true.into());
+    assert!(verify_memory(Some(&old), &P::Dictionary(d), opts).is_err());
+}
+
+// Use a unique IPA so a failed transfer cannot leave stale bundle files
+// in the next upgrade. Only the final Upgrade request can modify the app.
+fn prepare_archive(app: &Path) -> Result<PathBuf, Report> {
+    let payload = app.parent().ok_or_else(|| report!("no payload"))?;
+    if payload.file_name().and_then(|s| s.to_str()) != Some("Payload") {
+        bail!("bad payload")
+    }
+    let local = env::current_dir()?.join("Upgrade.ipa");
+    let zip = Command::new("/usr/bin/ditto")
+        .args(["-c", "-k", "--norsrc", "--keepParent"])
+        .arg(payload)
+        .arg(&local)
+        .output()?;
+    if !zip.status.success() {
+        bail!("archive failed")
+    }
+    Ok(local)
+}
+
+async fn open_channel(
+    d: &impl IdeviceProvider,
+) -> Result<(idevice::afc::AfcClient, Option<u64>), idevice::IdeviceError> {
+    let mut afc = idevice::afc::AfcClient::connect(d).await?;
+    step("afc_ready");
+    let free = afc
+        .get_device_info_raw()
+        .await?
+        .get("FSFreeBytes")
+        .and_then(|s| s.parse::<u64>().ok());
+    Ok((afc, free))
+}
+
+fn channel_stage(e: &idevice::IdeviceError) -> &'static str {
+    use idevice::{IdeviceError as E, afc::errors::AfcError as A};
+    match e {
+        E::Afc(A::NoSpaceLeft) => "afc_space",
+        E::Afc(A::PermDenied) => "afc_denied",
+        E::Socket(_) => "afc_socket",
+        _ => "afc_service",
+    }
+}
+
+async fn upgrade_archive(
+    d: &impl IdeviceProvider,
+    local: &Path,
+    bid: &str,
+    expected: &(String, P, String),
+    mut afc: idevice::afc::AfcClient,
+) -> Result<bool, Report> {
+    use idevice::afc::opcode::AfcFopenMode;
+    step("local_read");
+    let mut input = std::fs::File::open(local)?;
+    let size = input.metadata()?.len();
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let remote = format!("PublicStaging/resignkit-{}-{nonce}.ipa", std::process::id());
+    step("afc_open");
+    let result: Result<bool, Report> = async {
+        let mut file = match tokio::time::timeout(
+            Duration::from_secs(20),
+            afc.open(remote.clone(), AfcFopenMode::WrOnly),
+        )
+        .await
+        {
+            Ok(Ok(file)) => file,
+            Ok(Err(e)) => {
+                step(channel_stage(&e));
+                return Err(e.into());
+            }
+            Err(_) => {
+                step("afc_timeout");
+                bail!("open stalled")
+            }
+        };
+        step("transfer");
+        let mut sent = 0u64;
+        let mut next = 10;
+        let mut buf = vec![0u8; 512 * 1024];
+        loop {
+            let n = input.read(&mut buf).inspect_err(|_| step("local_read"))?;
+            if n == 0 {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_secs(45), file.write_entire(&buf[..n])).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    step(channel_stage(&e));
+                    return Err(e.into());
+                }
+                Err(_) => {
+                    step("afc_timeout");
+                    bail!("upload stalled")
+                }
+            }
+            sent += n as u64;
+            while sent * 100 >= next * size && next < 100 {
+                step(&format!("upload_{next}"));
+                next += 10;
+            }
+        }
+        step("afc_close");
+        file.close().await?;
+        step("afc_size");
+        let meta = afc.get_file_info_raw(remote.clone()).await?;
+        if size == 0 || meta.get("st_size").and_then(|v| v.parse::<u64>().ok()) != Some(size) {
+            bail!("upload incomplete")
+        }
+        step("precheck");
+        if read(d, bid).await?.as_ref() != Some(expected) {
+            bail!("installation_changed")
+        }
+        step("proxy_connect");
+        let mut svc = InstallationProxyClient::connect(d).await?;
+        step("write");
+        let receipt = tokio::time::timeout(
+            Duration::from_secs(180),
+            svc.upgrade_with_callback(remote.clone(), None, async |_| {}, ()),
+        )
+        .await;
+        Ok(match receipt {
+            Ok(Ok(())) => true,
+            Ok(Err(idevice::IdeviceError::InstallationProxy(_))) => {
+                step("receipt_error");
+                false
+            }
+            Ok(Err(_)) => {
+                step("receipt_missing");
+                false
+            }
+            Err(_) => {
+                step("receipt_timeout");
+                false
+            }
+        })
+    }
+    .await;
+    if !matches!(result, Ok(false)) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), afc.remove(remote)).await;
+    }
+    result
+}
+
+struct Link {
+    d: wifi::Route,
+    info: IdeviceInfo,
+    before: Option<(String, P, String)>,
+    beat: Option<wifi::Heartbeat>,
+}
+async fn probe_link(
+    d: wifi::Route,
+    udid: &str,
+    bid: &str,
+    profile: Option<&str>,
+    progress: bool,
+    stage: &mut &'static str,
+) -> Result<Link, Report> {
+    *stage = "pairing";
+    let info =
+        tokio::time::timeout(Duration::from_secs(10), IdeviceInfo::from_device(&d)).await??;
+    if info.udid != udid {
+        *stage = "wrong_device";
+        bail!("identity")
+    }
+    let beat = if d.label() == "ReSignKit-WiFi" {
+        *stage = "heartbeat";
+        if progress {
+            step(*stage)
+        }
+        Some(tokio::time::timeout(Duration::from_secs(9), wifi::heartbeat(&d)).await??)
+    } else {
+        None
+    };
+    *stage = "read_device";
+    if progress {
+        step(*stage)
+    }
+    let before = tokio::time::timeout(Duration::from_secs(20), read(&d, bid)).await??;
+    if let Some(id) = profile {
+        *stage = "read_profile";
+        if progress {
+            step(*stage)
+        }
+        if !tokio::time::timeout(Duration::from_secs(18), verify_profile(&d, id)).await?? {
+            *stage = "profile_absent";
+            bail!("profile absent")
+        }
+    }
+    Ok(Link {
+        d,
+        info,
+        before,
+        beat,
+    })
+}
+fn hints(req: &J) -> Vec<String> {
+    let mut v = vec![];
+    for h in req["host"].as_str().into_iter().chain(
+        req["hints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(J::as_str),
+    ) {
+        if wifi::local(h) && !v.iter().any(|a| a == h) && v.len() < 4 {
+            v.push(h.to_string())
+        }
+    }
+    v
+}
+async fn connect_read(
+    req: &J,
+    bid: &str,
+    new_profile: Option<&str>,
+    progress: bool,
+) -> Result<Link, Report> {
+    let udid = req["device"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| report!("missing device"))?;
+    let profile = new_profile.or_else(|| {
+        if req["expires"].as_u64().unwrap_or(0) > 0 {
+            Some(req["profile"].as_str().unwrap_or(""))
+        } else {
+            None
+        }
+    });
+    let mut stage = "discovery";
+    let mut best = "discovery";
+    let routes = [
+        "discovery",
+        "pairing",
+        "wrong_device",
+        "heartbeat",
+        "read_device",
+        "read_profile",
+        "profile_absent",
+    ];
+    let search = async {
+        for pass in 0..if progress { 2 } else { 1 } {
+            if pass > 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            if progress {
+                step("discovery")
+            }
+            let addr = UsbmuxdAddr::default();
+            let mut queue = vec![];
+            if let Ok(Ok(list)) = tokio::time::timeout(Duration::from_secs(4), async {
+                addr.connect(1).await?.get_devices().await
+            })
+            .await
+            {
+                for found in list.into_iter().filter(|x| x.udid == udid) {
+                    let usb = matches!(found.connection_type, Connection::Usb);
+                    let route = wifi::Route::Mux(found.to_provider(
+                        addr.clone(),
+                        if usb { "ReSignKit" } else { "ReSignKit-WiFi" },
+                    ));
+                    if usb {
+                        queue.insert(0, route)
+                    } else {
+                        queue.push(route)
+                    }
+                }
+            }
+            let saved = hints(req);
+            for phase in 0..3 {
+                let hosts = match phase {
+                    0 => vec![],
+                    1 => saved.clone(),
+                    _ => wifi::hosts()
+                        .await
+                        .into_iter()
+                        .filter(|h| !saved.contains(h))
+                        .collect(),
+                };
+                for h in hosts {
+                    if let Ok(Ok(w)) =
+                        tokio::time::timeout(Duration::from_secs(5), wifi::Wifi::paired(udid, &h))
+                            .await
+                    {
+                        queue.push(wifi::Route::Direct(w))
+                    }
+                }
+                for d in queue.drain(..) {
+                    if progress {
+                        step("pairing")
+                    }
+                    if let Ok(link) = probe_link(d, udid, bid, profile, progress, &mut stage).await
+                    {
+                        return Some(link);
+                    }
+                    if progress {
+                        step(stage)
+                    }
+                    if routes.iter().position(|s| s == &stage)
+                        > routes.iter().position(|s| s == &best)
+                    {
+                        best = stage
+                    }
+                    if stage == "profile_absent" && !progress {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    };
+    if let Ok(Some(link)) =
+        tokio::time::timeout(Duration::from_secs(if progress { 100 } else { 52 }), search).await
+    {
+        return Ok(link);
+    }
+    if progress {
+        step(if best == "discovery" { stage } else { best })
+    }
+    bail!("read failed")
+}
+
+#[test]
+fn only_local_deduplicated_hints() {
+    let h = hints(
+        &json!({"host":"tablet.local.","hints":["tablet.local.","10.1.1.2","8.8.8.8","localhost","host.invalid","127.0.0.1","::1"]}),
+    );
+    assert_eq!(h, vec!["tablet.local.", "10.1.1.2"]);
+}
+
+fn preserve_absent_group(mode: &str, previous: Option<&P>) -> bool {
+    matches!(mode, "install" | "renew")
+        && previous
+            .and_then(P::as_dictionary)
+            .is_some_and(|d| !d.contains_key("com.apple.security.application-groups"))
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    use isideload::sideload::sideloader::preserve_main_group_absence;
+    const GROUPS: &str = "com.apple.security.application-groups";
+    const MAIN: &str = "org.example.demo.TEST";
+    const AUTO: &str = "group.org.example.demo.TEST";
+
+    fn rights(groups: Option<&[&str]>) -> plist::Dictionary {
+        let mut d = plist::Dictionary::new();
+        d.insert(
+            "keychain-access-groups".into(),
+            P::Array(vec!["TEST.org.example.demo".into()]),
+        );
+        d.insert(MEMORY[0].into(), true.into());
+        if let Some(values) = groups {
+            d.insert(
+                GROUPS.into(),
+                P::Array(values.iter().map(|g| P::from(*g)).collect()),
+            );
+        }
+        d
+    }
+
+    #[test]
+    fn upgrade_and_renew_keep_absence_and_all_other_rights() {
+        let old = P::Dictionary(rights(None));
+        for mode in ["install", "renew"] {
+            let mut signed = rights(Some(&[AUTO]));
+            let options = memory_options(&json!({}), Some(&old));
+            assert!(verify_memory(Some(&old), &P::Dictionary(signed.clone()), options).is_err());
+            preserve_main_group_absence(
+                &mut signed,
+                preserve_absent_group(mode, Some(&old)),
+                MAIN,
+                MAIN,
+            );
+            assert_eq!(signed, rights(None));
+            verify_memory(Some(&old), &P::Dictionary(signed.clone()), options).unwrap();
+            signed.remove("keychain-access-groups");
+            assert!(verify_memory(Some(&old), &P::Dictionary(signed), options).is_err());
+        }
+    }
+
+    #[test]
+    fn fresh_install_unreadable_or_existing_group_is_unchanged() {
+        let invalid = P::String("invalid".into());
+        let existing = P::Dictionary(rights(Some(&[AUTO])));
+        let empty = P::Dictionary(rights(Some(&[])));
+        for previous in [None, Some(&invalid), Some(&existing), Some(&empty)] {
+            let mut signed = rights(Some(&[AUTO]));
+            preserve_main_group_absence(
+                &mut signed,
+                preserve_absent_group("install", previous),
+                MAIN,
+                MAIN,
+            );
+            assert_eq!(signed, rights(Some(&[AUTO])));
+        }
+    }
+
+    #[test]
+    fn custom_multiple_empty_and_malformed_groups_still_fail_comparison() {
+        let old = P::Dictionary(rights(None));
+        for groups in [
+            P::Array(vec!["group.custom".into()]),
+            P::Array(vec![AUTO.into(), "group.custom".into()]),
+            P::Array(vec![]),
+            P::Array(vec![true.into()]),
+            AUTO.into(),
+        ] {
+            let mut signed = rights(None);
+            signed.insert(GROUPS.into(), groups);
+            let original = signed.clone();
+            preserve_main_group_absence(&mut signed, true, MAIN, MAIN);
+            assert_eq!(signed, original);
+            assert!(verify_memory(Some(&old), &P::Dictionary(signed), [None; 2]).is_err());
+        }
+    }
+
+    #[test]
+    fn extension_is_not_modified() {
+        let mut ext = rights(Some(&[AUTO]));
+        preserve_main_group_absence(&mut ext, true, "org.example.demo.widget.TEST", MAIN);
+        assert_eq!(ext, rights(Some(&[AUTO])));
+    }
+
+    #[test]
+    fn explicit_memory_selection_is_still_required() {
+        let old = P::Dictionary(rights(None));
+        let mut signed = rights(Some(&[AUTO]));
+        preserve_main_group_absence(&mut signed, true, MAIN, MAIN);
+        let options = memory_options(
+            &json!({"memoryLimit":false,"virtualAddress":true}),
+            Some(&old),
+        );
+        assert!(verify_memory(Some(&old), &P::Dictionary(signed.clone()), options).is_err());
+        signed.remove(MEMORY[0]);
+        signed.insert(MEMORY[1].into(), true.into());
+        verify_memory(Some(&old), &P::Dictionary(signed), options).unwrap();
+    }
+}
+
+#[test]
+fn channel_errors_are_classified_without_raw_messages() {
+    use idevice::{IdeviceError as E, afc::errors::AfcError as A};
+    assert_eq!(channel_stage(&E::Afc(A::NoSpaceLeft)), "afc_space");
+    assert_eq!(channel_stage(&E::Afc(A::PermDenied)), "afc_denied");
+    assert_eq!(
+        channel_stage(&E::Socket(std::io::Error::other("private"))),
+        "afc_socket"
+    );
 }
