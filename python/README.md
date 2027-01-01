@@ -1,12 +1,12 @@
-# ReSignKit Py 0.4.9-py1
+# ReSignKit Py 0.4.9 正式版
 
-[下载 macOS 预发布版 / Download for Apple Silicon](https://github.com/shikeven4912-sketch/ReSignKit/releases/tag/v0.4.9-py1)
+[下载 macOS 正式版 / Download for Apple Silicon](https://github.com/shikeven4912-sketch/ReSignKit/releases/tag/v0.4.9-py1-afc.1)
 
 适用于 Apple Silicon 和 macOS 14 以上版本。解压后将 ReSignKit Py.app 放入应用程序目录。本版本采用本地临时签名，未经 Apple 公证。请核对发布页的 SHA-256，或从源码构建。
 
 用 Swift 提供图形界面和 CLI，Rust 引擎负责签名，Python 与 pymobiledevice3 负责设备通信。支持自动续签和带密码的 PKCS#12 证书导入、导出。请妥善保管含私钥的 .p12 文件，切勿上传到公开仓库。首次连接请先配对并信任设备。避免用多个续签工具同时管理同一个应用。
 
-上传中断时，当前源码会尝试恢复传输，详见下方的 AFC 上传恢复。若上传已完成，却长时间停在“正在安装”，可查看[小火箭与苹果在线授权排查](Shadowrocket.md)。旧版预发布包不包含本次 AFC 修复。
+上传中断时，当前源码会尝试恢复传输，详见下方的 AFC 上传恢复。若上传已完成，却长时间停在“正在安装”，可查看[小火箭与苹果在线授权排查](Shadowrocket.md)。本次正式版包含 AFC 修复，CLI 内部版本号仍为 0.4.9-py1。
 
 ## Build locally
 

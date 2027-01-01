@@ -2,7 +2,7 @@
 
 **Install ReSignKit on your Mac only.** Unlike AltStore Classic, ReSignKit requires no companion app on your iPhone or iPad, so it uses no sideloaded app slot of its own. Your Mac handles automatic renewal. Keep it awake, signed in and running ReSignKit, with your paired device reachable over Wi-Fi or USB.
 
-[Download for Mac](https://github.com/shikeven4912-sketch/ReSignKit/releases/latest/download/ReSignKit.zip) · [简体中文](README.zh-CN.md)
+[Download ReSignKit Py 0.4.9 for Apple Silicon · macOS 14+](https://github.com/shikeven4912-sketch/ReSignKit/releases/download/v0.4.9-py1-afc.1/ReSignKit-Py-0.4.9-py1-afc.1.zip) · [简体中文](README.zh-CN.md)
 
 ## Desktop preview
 
