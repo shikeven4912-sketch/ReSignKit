@@ -2,7 +2,7 @@
 import asyncio, hashlib, ipaddress, json, os, plistlib, socket, struct, sys, uuid
 from pathlib import Path
 from pymobiledevice3.lockdown import create_using_tcp, create_using_usbmux
-from pymobiledevice3.services.afc import AfcService
+from pymobiledevice3.services.afc import AfcService, AfcError, AfcException
 from pymobiledevice3.services.installation_proxy import InstallationProxyService
 from pymobiledevice3.services.misagent import MisagentService
 
@@ -68,21 +68,92 @@ class Progress:
             stage("upload_"+str(self.next))
             self.next+=10
 
-async def upload(q,remote,data,test):
-    progress=Progress(len(data))
-    cut=test and q.get("cut",False)
-    for attempt in range(4):
+async def mux_client(uid):
+    # Use the system-managed connection (USB or Wi-Fi) without starting
+    # a second TCP heartbeat for the same host.
+    try:
+        async with asyncio.timeout(5):
+            client = await create_using_usbmux(serial=uid, autopair=False)
+            if client.paired and client.udid == uid:
+                return client
+            await client.close()
+    except Exception as exc:
+        print("TRACE mux", type(exc).__name__, flush=True)
+    return None
+
+
+async def upload_client(q, prefer_mux=True):
+    uid = q["device"]
+    if prefer_mux:
+        client = await mux_client(uid)
+        if client is not None:
+            return client, "mux"
+
+    # A direct lockdown connection can wake a sleeping device. Allow
+    # Bonjour to catch up before starting AFC (which starts a heartbeat).
+    client, host = await connect(q)
+    if not host:
+        return client, "mux"
+    if prefer_mux:
         try:
-            if attempt:
-                stage("afc_retry")
-                await asyncio.sleep(2)
-            ld,_=await connect(q)
+            await asyncio.sleep(3)
+            mux = await mux_client(uid)
+        except BaseException:
+            await client.close()
+            raise
+        if mux is not None:
+            try:
+                await client.close()
+            except BaseException:
+                await mux.close()
+                raise
+            return mux, "mux"
+    return client, "tcp"
+
+
+RETRY_DELAYS = (2, 5, 10, 20, 30)
+FATAL_AFC = {AfcError.NO_SPACE_LEFT, AfcError.PERM_DENIED,
+             AfcError.INVALID_ARG, AfcError.OBJECT_IS_DIR}
+
+
+async def upload(q, remote, data, test):
+    # Bound the entire retry loop, including discovery and verification.
+    async with asyncio.timeout(330):
+        await upload_attempts(q, remote, data, test)
+
+
+async def upload_attempts(q, remote, data, test):
+    progress = Progress(len(data))
+    cut = test and q.get("cut", False)
+    failures = 0
+    prefer_mux = True
+    while True:
+        if failures:
+            stage("afc_retry")
+            await asyncio.sleep(RETRY_DELAYS[min(failures, len(RETRY_DELAYS))-1])
+        previous = progress.done
+        route = "discovery"
+        try:
+            ld, route = await upload_client(q, prefer_mux)
+            print("TRACE afc_route", route, flush=True)
             async with ld, AfcService(ld) as af:
                 await af.makedirs("/PublicStaging")
                 handle=await af.fopen(remote,"r+")
                 size=int((await af.stat(remote))["st_size"])
                 start=min(progress.done,size)
                 if size>len(data): raise ValueError("oversize")
+                if start:
+                    # Never trust a partial write past the last acknowledged chunk.
+                    try:
+                        digest = await af.get_file_hash_range(remote, 0, start)
+                    except AfcException as exc:
+                        if exc.status != AfcError.OP_NOT_SUPPORTED:
+                            raise
+                        digest = None
+                    if digest != hashlib.sha1(memoryview(data)[:start]).digest():
+                        start = 0
+                        progress = Progress(len(data))
+                        print("TRACE afc_restart prefix", flush=True)
                 if start:
                     await af.fseek(handle,start)
                     stage("resume_"+str(start//1048576))
@@ -106,8 +177,15 @@ async def upload(q,remote,data,test):
                 return
         except ValueError: raise
         except Exception as exc:
-            print("TRACE upload",type(exc).__name__,flush=True)
-            if attempt==3: raise
+            status = getattr(exc, "status", None)
+            print("TRACE upload", route, type(exc).__name__, status,
+                  "confirmed", progress.done, flush=True)
+            if isinstance(exc, AfcException) and status in FATAL_AFC:
+                raise
+            failures = 1 if progress.done > previous else failures + 1
+            # Keep using mux after progress. Only try direct TCP after
+            # repeated stalls on an advertised but unusable mux endpoint.
+            prefer_mux = not (route == "mux" and failures >= 2 and q["hosts"])
 
 async def deploy(q,test):
     remote="/PublicStaging/rkpy-"+uuid.uuid4().hex+".ipa"
@@ -118,7 +196,7 @@ async def deploy(q,test):
     try:
         stage("afc_open")
         created=True
-        async with asyncio.timeout(330): await upload(q,remote,data,test)
+        await upload(q,remote,data,test)
         if test:
             created=False
             return

@@ -8,6 +8,8 @@
 
 [Standalone Mac app and setup](desktop/README.md) · The instructions below apply to the original CLI only.
 
+[ReSignKit Py Wi-Fi upload recovery](python/README.md) · [Shadowrocket troubleshooting (中文)](python/Shadowrocket.md)
+
 ## CLI
 
 [简体中文](README.zh-CN.md) · Experimental macOS CLI for renewing an existing iOS or iPadOS app over Wi-Fi.

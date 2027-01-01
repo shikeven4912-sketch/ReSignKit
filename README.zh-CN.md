@@ -8,6 +8,8 @@
 
 [独立 Mac 应用与使用说明](desktop/README.zh-CN.md) · 下文仅适用于原命令行版本。
 
+[ReSignKit Py 无线传输与断点续传](python/README.md) · [小火箭开启后安装很慢怎么办？](python/Shadowrocket.md)
+
 ## CLI
 
 [English](README.md) · macOS 无线自动续签命令行工具，实验版。
